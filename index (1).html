@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Banana Hunt VR</title>
+<meta name="claude:search" content="A small 3D hunting game where you chase one target while another hunter chases you. It runs on a flat screen with keys or touch buttons, and in a WebXR headset you move by pushing off with your hands.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#8fd0ff;font:15px system-ui,sans-serif;touch-action:none}
+canvas{display:block}
+#hud{position:fixed;left:10px;top:10px;right:10px;padding:8px 12px;border-radius:8px;background:#000a;color:#fff}
+#hud b{font-size:18px}
+#pad{position:fixed;left:10px;right:10px;bottom:10px;display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+button{font:600 15px system-ui;padding:12px 18px;border:0;border-radius:8px;background:#fff;color:#222;user-select:none}
+</style>
+</head>
+<body>
+<div id="hud"><b id="status">Loading…</b><div id="help">Keys: WASD move, arrows turn, space jump. Or drag to look and use the buttons. Get close to your target to tag it.</div></div>
+<div id="pad">
+<button data-k="KeyA">Left</button><button data-k="KeyW">Forward</button><button data-k="KeyD">Right</button><button data-k="Space">Jump</button>
+<button id="again">New round</button><button id="vr">Enter VR</button>
+</div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+const $ = id => document.getElementById(id);
+const V = (x=0,y=0,z=0) => new THREE.Vector3(x,y,z);
+const SIZE = 22, HAND = 0.1, REACH = 1.6, BODY = 0.7;
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x8fd0ff);
+scene.fog = new THREE.Fog(0x8fd0ff, 20, 55);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x446633, 2.2));
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.05, 100);
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+
+const mat = c => new THREE.MeshLambertMaterial({color:c});
+function mesh(geo, color, x, y, z, parent=scene){
+  const m = new THREE.Mesh(geo, mat(color));
+  m.position.set(x,y,z); parent.add(m); return m;
+}
+mesh(new THREE.BoxGeometry(SIZE*2,1,SIZE*2), 0x4f8f3a, 0,-0.5,0);
+
+const boxes = [];
+function solid(x,y,z,w,h,d,color){
+  mesh(new THREE.BoxGeometry(w,h,d), color, x,y,z);
+  boxes.push(new THREE.Box3(V(x-w/2,y-h/2,z-d/2), V(x+w/2,y+h/2,z+d/2)));
+}
+for (const [x,z] of [[-9,-8],[-3,-12],[8,-10],[12,2],[-13,3],[-7,11],[4,13],[13,12],[5,-3],[-6,-1]]){
+  solid(x,2.5,z, 1,5,1, 0x7a4a24);
+  mesh(new THREE.SphereGeometry(1.8,10,8), 0x2f6b2a, x,5.6,z);
+}
+for (const [x,z,w,h,d] of [[0,-6,3,1,3],[-10,-2,2,1.6,4],[7,6,4,0.8,2],[-2,8,2,2,2],[10,-4,2,1.2,2]])
+  solid(x,h/2,z, w,h,d, 0x8a8a80);
+for (const s of [-1,1]){
+  solid(s*SIZE,1.5,0, 1,3,SIZE*2, 0x5a3d22);
+  solid(0,1.5,s*SIZE, SIZE*2,3,1, 0x5a3d22);
+}
+
+// Returns the surface point and direction if a ball at p overlaps the world.
+function contact(p, r){
+  if (p.y < r) return {point:V(p.x,r,p.z), normal:V(0,1,0)};
+  for (const b of boxes){
+    let best = null;
+    for (const a of ['x','y','z']){
+      const lo = p[a]-(b.min[a]-r), hi = (b.max[a]+r)-p[a];
+      if (lo <= 0 || hi <= 0) { best = null; break; }
+      const depth = Math.min(lo,hi);
+      if (!best || depth < best.depth) best = {a, depth, sign: lo < hi ? -1 : 1};
+    }
+    if (best){
+      const normal = V(); normal[best.a] = best.sign;
+      return {point:p.clone().addScaledVector(normal,best.depth), normal};
+    }
+  }
+  return null;
+}
+
+const NAMES = ['You','Mango','Pickle','Noodle','Biscuit','Waffle'];
+const COLORS = [0,0xffa31a,0x66cc44,0xdd55cc,0xd9a066,0x44bbee];
+const PURPLE = 0x8b3fd9;
+// Two-part arm: shoulder to elbow to hand. "out" is the way the elbow bends.
+function makeArm(parent){
+  const parts = [0,1].map(() => mesh(new THREE.CylinderGeometry(0.055,0.055,1,10), PURPLE, 0,0,0, parent));
+  const elbowBall = mesh(new THREE.SphereGeometry(0.065,10,8), PURPLE, 0,0,0, parent);
+  const place = (m,a,b) => {
+    const d = b.clone().sub(a), len = d.length();
+    m.position.copy(a).addScaledVector(d, 0.5);
+    m.scale.y = len;
+    if (len > 0.001) m.quaternion.setFromUnitVectors(V(0,1,0), d.divideScalar(len));
+  };
+  return {
+    pose(shoulder, hand, out){
+      const bend = Math.max(0.04, 0.45 - shoulder.distanceTo(hand)*0.4);
+      const elbow = shoulder.clone().lerp(hand, 0.5).addScaledVector(out.clone().normalize(), bend);
+      place(parts[0], shoulder, elbow); place(parts[1], elbow, hand); elbowBall.position.copy(elbow);
+    },
+    show(v){ parts.forEach(m => m.visible = v); elbowBall.visible = v; }
+  };
+}
+function monkey(withHead){
+  const g = new THREE.Group();
+  const ball = (r,c,x,y,z) => mesh(new THREE.SphereGeometry(r,16,12), c, x,y,z, g);
+  ball(0.27, PURPLE, 0,0.45,0).scale.set(1,1.15,0.85);
+  ball(0.17, 0xf2c58f, 0,0.43,0.12).scale.set(1,1.2,0.7);
+  const tail = mesh(new THREE.TorusGeometry(0.17,0.045,8,24,Math.PI*1.6), PURPLE, 0,0.42,-0.36, g);
+  tail.rotation.y = Math.PI/2;
+  if (withHead){
+    mesh(new THREE.TorusGeometry(0.16,0.055,8,20), 0xffd21f, 0,0.73,0, g).rotation.x = Math.PI/2;
+    ball(0.23, PURPLE, 0,0.95,0);
+    ball(0.13, 0xf2c58f, 0,0.89,0.15).scale.set(1.2,0.85,0.8);
+    for (const s of [-1,1]){
+      ball(0.1, PURPLE, s*0.25,1.02,0);
+      ball(0.055, 0xf2c58f, s*0.26,1.02,0.07);
+      ball(0.06, 0xffffff, s*0.085,1.02,0.18);
+      ball(0.03, 0x111111, s*0.085,1.02,0.23);
+      const arm = makeArm(g);
+      const hand = V(s*0.55,0.2,0.1);
+      arm.pose(V(s*0.23,0.62,0), hand, V(s,0,-0.3));
+      ball(0.09, PURPLE, hand.x,hand.y,hand.z);
+    }
+  }
+  scene.add(g);
+  return g;
+}
+const myBody = monkey(false);
+monkey(true).position.set(0,0,-3); // statue so you can see your character
+const hunters = NAMES.map((name,i) => {
+  const g = new THREE.Group();
+  if (i){
+    mesh(new THREE.SphereGeometry(0.4,14,10), COLORS[i], 0,0.45,0, g);
+    mesh(new THREE.SphereGeometry(0.28,14,10), COLORS[i], 0,1,0, g);
+    for (const s of [-1,1]) mesh(new THREE.SphereGeometry(0.05,8,6), 0x111111, s*0.1,1.05,0.25, g);
+    scene.add(g);
+  }
+  return {name, i, g, alive:true, target:null, pos:g.position};
+});
+const me = hunters[0];
+const marker = mesh(new THREE.ConeGeometry(0.2,0.4,8), 0xffee00, 0,0,0);
+marker.rotation.x = Math.PI;
+
+let timer = 0, over = false, yaw = 0, pitch = 0;
+const vel = V();
+
+function newRound(){
+  const order = [...hunters].sort(() => Math.random()-0.5);
+  order.forEach((h,i) => { h.target = order[(i+1)%order.length]; h.alive = true; h.g.visible = true; });
+  hunters.slice(1).forEach((h,i) => {
+    const a = i/5*Math.PI*2;
+    h.pos.set(Math.sin(a)*15, 0, Math.cos(a)*15);
+  });
+  rig.position.set(0,0,0); vel.set(0,0,0); timer = 8; over = false;
+}
+
+// Arm movement
+const grips = [0,1].map(i => {
+  const g = renderer.xr.getControllerGrip(i); rig.add(g);
+  const view = mesh(new THREE.SphereGeometry(HAND,12,10), PURPLE, 0,0,0);
+  view.visible = false;
+  g.addEventListener('connected', e => g.userData.side = e.data.handedness === 'left' ? -1 : 1);
+  return {g, view, anchor:null, normal:null, prev:false};
+});
+
+// Hands you see on a flat screen
+const flatHands = [-1,1].map(s => mesh(new THREE.SphereGeometry(0.07,12,10), PURPLE, s*0.3,-0.25,-0.5, camera));
+
+const myArms = [makeArm(scene), makeArm(scene)];
+
+// Wrist sign
+const cv = document.createElement('canvas'); cv.width = 512; cv.height = 128;
+const tex = new THREE.CanvasTexture(cv);
+const sign = new THREE.Mesh(new THREE.PlaneGeometry(0.4,0.1), new THREE.MeshBasicMaterial({map:tex, depthTest:false}));
+sign.renderOrder = 1; scene.add(sign);
+let shown = '';
+function say(text){
+  if (text === shown) return;
+  shown = text; $('status').textContent = text;
+  const c = cv.getContext('2d');
+  c.fillStyle = '#222'; c.fillRect(0,0,512,128);
+  c.fillStyle = '#fff'; c.font = 'bold 38px system-ui'; c.textAlign = 'center';
+  c.fillText(text, 256, 76, 490); tex.needsUpdate = true;
+}
+
+const keys = {};
+addEventListener('keydown', e => { keys[e.code] = true; if (e.code === 'Space') e.preventDefault(); });
+addEventListener('keyup', e => keys[e.code] = false);
+for (const b of document.querySelectorAll('[data-k]')){
+  b.onpointerdown = () => keys[b.dataset.k] = true;
+  b.onpointerup = b.onpointerleave = b.onpointercancel = () => keys[b.dataset.k] = false;
+}
+let drag = null;
+renderer.domElement.onpointerdown = e => drag = [e.clientX,e.clientY];
+addEventListener('pointerup', () => drag = null);
+addEventListener('pointermove', e => {
+  if (!drag) return;
+  yaw -= (e.clientX-drag[0])*0.005;
+  pitch = THREE.MathUtils.clamp(pitch-(e.clientY-drag[1])*0.005, -1.2, 1.2);
+  drag = [e.clientX,e.clientY];
+});
+$('again').onclick = newRound;
+
+function headWorld(){ rig.updateMatrixWorld(true); return rig.localToWorld(camera.position.clone()); }
+
+function collideBody(){
+  for (const drop of [0, BODY]){
+    const p = headWorld(); p.y -= drop;
+    const hit = contact(p, 0.22);
+    if (hit){
+      rig.position.add(hit.point.sub(p));
+      const into = vel.dot(hit.normal);
+      if (into < 0) vel.addScaledVector(hit.normal, -into);
+    }
+  }
+}
+
+function moveVR(dt){
+  const push = V(); let n = 0;
+  const head = headWorld();
+  for (const h of grips){
+    const local = h.g.position.clone().sub(camera.position).multiplyScalar(REACH).add(camera.position);
+    const p = rig.localToWorld(local);
+    if (h.anchor){
+      const off = p.clone().sub(h.anchor);
+      if (off.length() > 0.7 || off.dot(h.normal) > 0.03) h.anchor = null;
+    } else if (h.g.visible){
+      const hit = contact(p, HAND);
+      if (hit){ h.anchor = hit.point; h.normal = hit.normal; }
+    }
+    if (h.anchor){ push.add(h.anchor.clone().sub(p)); n++; }
+    h.view.position.copy(h.anchor || p);
+  }
+  if (n){
+    push.divideScalar(n).clampLength(0, 8*dt);
+    rig.position.add(push);
+    vel.copy(push).divideScalar(dt);
+  } else {
+    vel.y -= 9.8*dt;
+    rig.position.addScaledVector(vel, dt);
+  }
+  collideBody();
+
+  // Right stick: snap turn
+  for (const src of renderer.xr.getSession().inputSources){
+    const pad = src.gamepad;
+    if (!pad) continue;
+    if (over && (pad.buttons[4]?.pressed)) newRound();
+    if (src.handedness !== 'right') continue;
+    const x = pad.axes[2] || 0;
+    if (Math.abs(x) > 0.7 && !moveVR.turned){
+      const a = -Math.sign(x)*Math.PI/6;
+      rig.position.sub(head).applyAxisAngle(V(0,1,0), a).add(head);
+      rig.rotation.y += a;
+      grips.forEach(h => h.anchor = null);
+      moveVR.turned = true;
+    }
+    if (Math.abs(x) < 0.3) moveVR.turned = false;
+  }
+}
+
+function moveFlat(dt){
+  yaw += ((keys.ArrowLeft?1:0)-(keys.ArrowRight?1:0))*2.2*dt;
+  camera.position.set(0,1.3,0);
+  camera.rotation.set(pitch, yaw, 0, 'YXZ');
+  const dir = V((keys.KeyD?1:0)-(keys.KeyA?1:0), 0, (keys.KeyS?1:0)-(keys.KeyW?1:0))
+    .clampLength(0,1).applyAxisAngle(V(0,1,0), yaw);
+  vel.x = dir.x*4; vel.z = dir.z*4; vel.y -= 12*dt;
+  if (keys.Space && contact(V(rig.position.x, rig.position.y+0.33, rig.position.z), 0.36)) vel.y = 6;
+  rig.position.addScaledVector(vel, dt);
+  collideBody();
+}
+
+function hunt(dt){
+  const head = headWorld();
+  const chest = h => h === me ? head : h.pos.clone().setY(h.pos.y+0.8);
+  if (!me.alive) return say('You were caught! New round: A or X');
+  if (over) return say('You win! New round: A or X');
+  if (timer > 0){ timer -= dt; return say('Get away! ' + Math.ceil(timer)); }
+
+  for (const h of hunters){
+    if (!h.alive || h.target === h) continue;
+    const prey = h.target;
+    if (h !== me){
+      const to = chest(prey).sub(h.pos).setY(0);
+      h.g.rotation.y = Math.atan2(to.x, to.z);
+      h.pos.addScaledVector(to.normalize(), 1.9*dt);
+      const hit = contact(V(h.pos.x, 0.45, h.pos.z), 0.4);
+      if (hit){
+        h.pos.x = hit.point.x; h.pos.z = hit.point.z;
+        h.pos.x += hit.normal.z*1.5*dt; h.pos.z -= hit.normal.x*1.5*dt;
+      }
+    }
+    let caught;
+    if (h === me && renderer.xr.isPresenting)
+      caught = grips.some(g => g.view.position.distanceTo(chest(prey)) < 0.55);
+    else caught = chest(h).distanceTo(chest(prey)) < 1;
+    if (caught){
+      prey.alive = false; prey.g.visible = false; h.target = prey.target;
+    }
+  }
+  over = hunters.filter(h => h.alive).length < 2;
+  if (me.alive && !over)
+    say('Hunt ' + me.target.name + ' · ' + Math.round(head.distanceTo(chest(me.target))) + ' m');
+}
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const inVR = renderer.xr.isPresenting;
+  grips.forEach(h => h.view.visible = inVR);
+  if (dt > 0){ inVR ? moveVR(dt) : moveFlat(dt); hunt(dt); }
+  marker.visible = timer <= 0 && me.alive && !over;
+  if (marker.visible) marker.position.copy(me.target.pos).y += 1.8;
+  sign.visible = inVR;
+  flatHands.forEach(h => h.visible = !inVR);
+  const look = V(0,0,-1).applyQuaternion(camera.getWorldQuaternion(new THREE.Quaternion()));
+  myBody.position.copy(headWorld()).y -= 1.05;
+  myBody.rotation.y = Math.atan2(look.x, look.z);
+  myBody.position.addScaledVector(look.setY(0).normalize(), -0.1);
+  if (inVR){
+    sign.position.copy(grips[0].view.position).y += 0.18;
+    sign.lookAt(headWorld());
+  }
+  myBody.updateMatrixWorld(true);
+  rig.updateMatrixWorld(true);
+  myArms.forEach((arm,i) => {
+    const s = (inVR && grips[i].g.userData.side) || (i ? 1 : -1);
+    // the body faces forward (+z), so your left side is its +x
+    const shoulder = myBody.localToWorld(V(-s*0.23,0.62,0));
+    const hand = (inVR ? grips[i].view : flatHands[i]).getWorldPosition(V());
+    const out = V(-s,0,-0.4).applyQuaternion(myBody.quaternion);
+    arm.pose(shoulder, hand, out);
+  });
+  renderer.render(scene, camera);
+});
+
+$('vr').onclick = async () => {
+  try {
+    renderer.xr.setReferenceSpaceType('local-floor');
+    const session = await navigator.xr.requestSession('immersive-vr', {optionalFeatures:['local-floor']});
+    session.addEventListener('end', () => { rig.rotation.y = 0; vel.set(0,0,0); });
+    await renderer.xr.setSession(session);
+  } catch (e) {
+    $('help').textContent = 'VR cannot start on this page or device. To play in VR, host this file on an HTTPS website and open it in your headset browser.';
+  }
+};
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+newRound();
+</script>
+</body>
+</html>
